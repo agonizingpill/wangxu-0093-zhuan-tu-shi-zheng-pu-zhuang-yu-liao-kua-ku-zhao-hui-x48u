@@ -5,8 +5,9 @@ from psycopg.types.json import Jsonb
 from core.errors import DomainError
 from domain.compatibility import approved_for
 from domain.requisition import get_work, require_open
+from domain.weights import LEGACY_WEIGHTS, normalize_weights
 
-CHANNEL_WEIGHTS = {"exact": 1.2, "substitution": 0.9, "nearby": 0.8}
+CHANNEL_WEIGHTS = dict(LEGACY_WEIGHTS)
 RRF_K = 20
 CHANNEL_LIMIT = 40
 RESULT_LIMIT = 20
@@ -30,7 +31,8 @@ def qualified_lots(conn, work, permitted_specs):
     return qualified
 
 
-def fused_rank(lots, requested, alternatives):
+def fused_rank(lots, requested, alternatives, weights=None):
+    channel_weights = normalize_weights(weights) if weights is not None else dict(CHANNEL_WEIGHTS)
     exact = [lot for lot in lots if lot["spec_code"] == requested]
     substitute = [lot for lot in lots if lot["spec_code"] in alternatives]
     ranks = {
@@ -44,7 +46,7 @@ def fused_rank(lots, requested, alternatives):
     for channel, ranking in ranks.items():
         for rank, lot in enumerate(ranking[:CHANNEL_LIMIT], 1):
             evidence[lot["code"]][channel] = rank
-            scores[lot["code"]] += CHANNEL_WEIGHTS[channel] / (RRF_K + rank)
+            scores[lot["code"]] += channel_weights[channel] / (RRF_K + rank)
     eligible = [lot for lot in lots if evidence[lot["code"]]]
     ordered = sorted(eligible, key=lambda lot: (-scores[lot["code"]], lot["distance_km"], lot["code"]))
     return [
@@ -53,15 +55,23 @@ def fused_rank(lots, requested, alternatives):
     ]
 
 
-def record_recall(conn, requisition_code):
+def record_recall(conn, requisition_code, *, weights=None, weight_version_id=None,
+                  weight_version_code=None):
     work = get_work(conn, requisition_code, lock=True)
     require_open(work)
     alternatives = approved_for(conn, work)
     lots = qualified_lots(conn, work, {work["spec_code"], *alternatives})
-    ranked = fused_rank(lots, work["spec_code"], alternatives)
+    effective_weights = normalize_weights(weights) if weights is not None else dict(CHANNEL_WEIGHTS)
+    version_code = weight_version_code or ("LEGACY" if weights is None else None)
+    ranked = fused_rank(lots, work["spec_code"], alternatives, effective_weights)
     run = conn.execute("""
-        INSERT INTO recall_runs(requisition_code,candidate_count) VALUES (%s,%s) RETURNING id,candidate_count
-    """, (requisition_code, len(ranked))).fetchone()
+        INSERT INTO recall_runs(
+            requisition_code,candidate_count,weight_version_id,weight_version_code,weights)
+        VALUES (%s,%s,%s,%s,%s) RETURNING id,candidate_count
+    """, (
+        requisition_code, len(ranked), weight_version_id, version_code,
+        Jsonb(effective_weights),
+    )).fetchone()
     for rank, lot in enumerate(ranked, start=1):
         conn.execute("""
             INSERT INTO recall_candidates(run_id, lot_code, rank, score, distance_km, observed_units, channels)

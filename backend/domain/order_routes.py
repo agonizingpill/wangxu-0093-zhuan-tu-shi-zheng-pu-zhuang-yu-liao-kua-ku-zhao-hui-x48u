@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Path
 from core.access import allow
 from core.db import transaction
 from core.jobs import enqueue
-from domain import allocation, recall, requisition
+from domain import allocation, recall, requisition, weights
 from domain.contracts import AllocationInput, Code, RequisitionInput
 
 orders = APIRouter(prefix="/requisitions", tags=["工程需料与调拨"])
@@ -32,7 +32,9 @@ def view_work(code: Code, _=Depends(allow())):
 def recall_stock(code: Code, _=Depends(allow("admin", "operator"))):
     with transaction() as conn:
         requisition.require_open(requisition.get_work(conn, code, lock=True))
-        return enqueue(conn, "paving:recall", {"code": code})
+        # 排队即钉住当前生效权重版次：切换权重不影响已排队搜料的出榜口径。
+        pinned = weights.pin_for_recall(conn)
+        return enqueue(conn, "paving:recall", {"code": code, **pinned})
 
 
 @orders.get("/{code}/recall-runs")

@@ -31,6 +31,22 @@
 
 先按用途批准名单、品相等级、单批够量与本地投影距离过滤。完全规格通道按品相、片数排序，获准替代通道按审批偏好、品相和片数排序，距离通道按欧氏距离排序。各通道最多取 40 批。按 `Σ w_c/(20+r_c)` 融合，其中 `r_c` 从 1 开始，完全规格、批准替代、距离的权重分别为 1.2、0.9 和 0.8。最多持久化 20 批，同分选近库再比批次号。固定台账、替代规则与需料产生相同的排名和分数。无候选时召回成功保存 0 行；现场库存不足、资格撤销或旧批次会阻止锁料。
 
+## 权重试调与新旧对照
+
+库管可把三套通道权重保存为**权重版次**（迁移 `014_weight_trial.sql` 预置 `LEGACY` 旧版，权重即上述 1.2/0.9/0.8，初始为 active 且是基线锚点），再对同一次搜料生成旧版/新版两份前二十名对照。
+
+- `GET /recall-weight-versions`（别名 `/recall-weights`）列出版次、权重、`active` 与 `is_baseline`。
+- `POST /recall-weight-versions`（admin/operator）建版，请求体 `{"code","label","weights":{"exact":1.5,"substitution":0.6,"nearby":1.0},"note"}`；也接受扁平的 `exact/substitution/nearby` 或 `exact_weight` 等别名，`"activate": true` 可建版即切换。
+- `POST /recall-weight-versions/{id或code}/activate`（或 `POST /recall-weight-versions/switch`，体传 `{"version": id或code}`）切换当前生效版次。切换在一个事务内把旧 active 置为 `retired`、目标置为 `active`；权重非法或版次不存在时请求失败，事务回滚，**旧版继续生效**。
+- `POST /recall-comparisons`（admin/operator，202）发起对照：`{"requisition_code":"WALK-031","baseline_version":"LEGACY","candidate_version":"<新版code或id>"}`；两侧版次均可省略（旧版默认 `LEGACY` 基线，新版默认当前 active，否则取最近创建的非基线版次）。别名入口：`POST /weight-comparisons`、`POST /requisitions/{code}/weight-comparison(s)`。
+- `GET /recall-comparisons/{id}` 取结果（别名 `/weight-comparisons/{id}`，需轮询至 `succeeded`；也可查 `GET /jobs/{job_id}`）。响应同时给出 `old`/`new` 与 `baseline`/`candidate` 两侧，每侧含 `version{id,code,label,weights}`、`candidate_count` 和 `candidates`（rank、lot_code、score、channels、`version_code/label/weights` 逐行标注）。`GET /recall-comparisons?requisition_code=` 与 `GET /requisitions/{code}/weight-comparisons` 列历史；`POST /recall-comparisons/{id}/resume` 为中断/失败后重新排队，已成功的对照幂等返回。
+
+一致性口径：
+
+1. **排队即冻结**。创建对照的同一事务内保存搜料单、排队时盘存候选宇宙（片数、品相、坐标与距离）和已批准替代资格（含审批偏好），并复制两套权重及其版次标识。Worker 中断恢复只重算冻结快照，不再读当前盘存、资格或 active 版次；重复执行幂等，候选不重复。
+2. **权重随排队钉住**。普通 `POST /requisitions/{code}/recall` 入队时把当时 active 版次的 id/code/权重写入 job 载荷与 `recall_runs` 新列；切换后，切换前排队的搜料无论何时出榜都用原权重。历史无钉住信息的任务回落到 `LEGACY` 口径。
+3. **正式榜不受对照影响**。对照结果只写 `recall_comparisons*` 独立表；现场锁料仍按 `recall_runs` 中该需料单最新正式榜与现行复查执行，对照任务进行期间搜料照常接单、领料照常锁批。
+
 ## 启动与开发
 
 ```bash
@@ -47,6 +63,7 @@ curl http://127.0.0.1:18392/health
 | 规格、台账、盘点 | `GET /stock/catalog`、`GET /stock/lots`、`POST /stock/lots`、`POST /stock/lots/{code}/recount` | `backend/domain/inventory.py` |
 | 用途替代 | `GET /substitutions`、`POST /substitutions/review` | `backend/domain/compatibility.py` |
 | 需料与候选 | `GET /requisitions`、`POST /requisitions`、`POST /requisitions/{code}/recall`、`GET /recall-runs/{id}` | `backend/domain/requisition.py`、`recall.py` |
+| 权重版次与新旧对照 | `GET/POST /recall-weight-versions`、`POST /recall-weight-versions/{ref}/activate`、`POST /recall-comparisons`、`GET /recall-comparisons/{id}`、`POST /recall-comparisons/{id}/resume` | `backend/domain/weights.py`、`comparison.py`、`weight_routes.py` |
 | 锁料 | `GET /requisitions/{code}/allocation`、`POST /requisitions/{code}/allocation` | `backend/domain/allocation.py` |
 
 Python 3.11.2 与 FastAPI 提供 HTTP 接口，PostgreSQL 16 保存台账、审计和持久任务，Redis 7 保存 Worker 心跳，Nginx 为入口网关；Compose 共五个服务。配置项见 `.env.example`，启动参数包括端口、数据库密码、JWT 密钥、自动演示数据开关与三角色密码。对外环境应替换演示凭据。枚举 `SiteUse`、`Grade`、`RuleState` 定义在 `backend/domain/contracts.py` 并由 SQL 约束保护，`open/allocated` 状态由需料和调拨模块及迁移约束共同定义。
